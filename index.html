@@ -56,6 +56,12 @@
   .upload-label{font-size:13px;font-weight:500;color:var(--text2);}
   .upload-hint{font-size:11px;color:var(--text3);margin-top:4px;}
 
+  /* campaign tabs */
+  .campaign-tabs{display:flex;gap:6px;padding:8px 24px;background:var(--surface2);border-bottom:1px solid var(--border);flex-wrap:wrap;align-items:center;}
+  .camp-tab{padding:4px 12px;font-size:11px;font-weight:500;border:1px solid var(--border2);border-radius:12px;background:var(--surface);color:var(--text2);cursor:pointer;transition:all .15s;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis;}
+  .camp-tab:hover{background:var(--surface2);}
+  .camp-tab.active{background:var(--text);color:#fff;border-color:var(--text);}
+
   /* game tabs */
   .game-tabs{display:flex;border-bottom:1px solid var(--border);background:var(--surface);padding:0 24px;}
   .game-tab{padding:10px 20px;font-size:13px;font-weight:500;cursor:pointer;border:none;background:none;color:var(--text2);border-bottom:2px solid transparent;margin-bottom:-1px;transition:color .15s;}
@@ -247,7 +253,17 @@ const GAME_COLOR={Domino:'domino',Poker:'poker'};
 const GAME_LABEL={Domino:'Domino (99)',Poker:'Poker (38)'};
 const THRESHOLDS={Domino:[60,20,59],Poker:[30,10,29]};
 const TWD=30;
-const LS_KEY='moloco_cols_v1';
+const LS_KEY='moloco_cols_v2';
+
+// Campaign name → game mapping (special cases + pattern rules)
+const CAMP_SPECIAL={'LUXY Poker_AOS_IDN_ROAS_250422':'Domino'};
+function campToGame(campName){
+  if(CAMP_SPECIAL[campName]) return CAMP_SPECIAL[campName];
+  if(campName.includes('99')) return 'Domino';
+  if(campName.includes('38')) return 'Poker';
+  return null; // fallback to App Id
+}
+const ALL_CAMPS='__ALL__';
 
 // All possible cols; default-on ones listed
 const ALL_COLS=['users','cpi','d1r','d3r','d7r','d1arpu','d3arpu','d7arpu','d1roas','d3roas','d7roas'];
@@ -259,7 +275,7 @@ function loadColState(){
 function saveColState(cols){try{localStorage.setItem(LS_KEY,JSON.stringify(cols));}catch{}}
 
 let state={
-  data:{},game:'Domino',view:'actions',files:[],
+  data:{},game:'Domino',campaign:ALL_CAMPS,view:'actions',files:[],
   sort:{key:'d1r',asc:true},search:'',
   cols: (()=>{
     const saved=loadColState();
@@ -341,14 +357,21 @@ function processCSV(rows,fname){
   const nameKey=type==='creative'?'Ad':'Site Id';
   const isChannel=type==='channel';
   rows.forEach(row=>{
-    const game=APP_MAP[row['App Id']||''];if(!game)return;
-    if(!state.data[game])state.data[game]={channel:[],creative:[]};
+    const appId=row['App Id']||'';
+    const campName=row['Campaign']||'';
+    // Determine game: try campaign name first, then App Id
+    const game=campToGame(campName)||APP_MAP[appId];
+    if(!game)return;
+    if(!state.data[game])state.data[game]={channel:[],creative:[],campaigns:new Set()};
+    if(campName) state.data[game].campaigns.add(campName);
     const users=parseFloat(row['Users'])||0,cost=parseFloat(row['Cost'])||0,cpi=parseFloat(row['Average eCPI'])||0;
     const name=row[nameKey]||'';
     const bucket=state.data[game][type];
     const getD=col=>{const v=row[col]??row[col+' - partial'];return parseFloat(v)||0;};
-    let ex=bucket.find(r=>r.name===name);
-    if(!ex){ex={name,users,cost,cpi,d1r:0,d3r:0,d7r:null,rev1:null,rev3:null,rev7:null,isChannel};bucket.push(ex);}
+    // key = name + campaign for uniqueness
+    const rowKey=campName?`${campName}|||${name}`:name;
+    let ex=bucket.find(r=>r._key===rowKey);
+    if(!ex){ex={_key:rowKey,name,campaign:campName,users,cost,cpi,d1r:0,d3r:0,d7r:null,rev1:null,rev3:null,rev7:null,isChannel};bucket.push(ex);}
     if(metric==='retention'){
       ex.users=users;ex.cost=cost;ex.cpi=cpi;
       ex.d1r=users>0?getD('sessions - Unique users - day 1')/users:0;
@@ -377,6 +400,10 @@ function mergeRevenue(){
         r.d7roas=hr&&r.rev7!==null&&r.cost>0?r.rev7/r.cost:null;
         r.hasRev=hr;
       });
+  // Convert campaign Sets to sorted arrays
+  for(const game of Object.keys(state.data)){
+    state.data[game].campaigns=[...state.data[game].campaigns].sort();
+  }
 }
 
 function updateToggles(){
@@ -432,8 +459,38 @@ function visibleIssues(allIssues){
 function renderAll(){
   const games=Object.keys(state.data);if(!games.length)return;
   if(!state.data[state.game])state.game=games[0];
+
+  // Game tabs — label as 99 / 38
+  const gameShortLabel={Domino:'Domino 99',Poker:'Poker 38'};
   document.getElementById('game-tabs').innerHTML=games.map(g=>
-    `<button class="game-tab ${state.game===g?'active-'+GAME_COLOR[g]:''}" onclick="setGame('${g}')">${GAME_LABEL[g]||g}</button>`).join('');
+    `<button class="game-tab ${state.game===g?'active-'+GAME_COLOR[g]:''}" onclick="setGame('${g}')">${gameShortLabel[g]||g}</button>`).join('');
+
+  // Campaign tabs
+  const gd=state.data[state.game]||{campaigns:[]};
+  const camps=gd.campaigns||[];
+  const hasCamps=camps.length>0;
+  let campTabsEl=document.getElementById('campaign-tabs');
+  if(!campTabsEl){
+    campTabsEl=document.createElement('div');
+    campTabsEl.id='campaign-tabs';
+    campTabsEl.className='campaign-tabs';
+    document.getElementById('game-tabs').after(campTabsEl);
+  }
+  if(hasCamps){
+    // Validate current campaign still exists
+    if(state.campaign!==ALL_CAMPS&&!camps.includes(state.campaign)) state.campaign=ALL_CAMPS;
+    campTabsEl.style.display='flex';
+    campTabsEl.innerHTML=
+      `<button class="camp-tab ${state.campaign===ALL_CAMPS?'active':''}" onclick="setCampaign('${ALL_CAMPS}')">全部</button>`+
+      camps.map(c=>{
+        const short=c.length>28?c.slice(0,26)+'…':c;
+        return`<button class="camp-tab ${state.campaign===c?'active':''}" onclick="setCampaign('${c.replace(/'/g,"\\'")}')" title="${c}">${short}</button>`;
+      }).join('');
+  } else {
+    campTabsEl.style.display='none';
+    state.campaign=ALL_CAMPS;
+  }
+
   document.getElementById('upload-view').style.display='none';
   document.getElementById('main-view').style.display='block';
   document.getElementById('copy-btn').style.display='';
@@ -442,7 +499,16 @@ function renderAll(){
   renderContent();
 }
 
-function setGame(g){state.game=g;renderAll();}
+function setGame(g){state.game=g;state.campaign=ALL_CAMPS;renderAll();}
+function setCampaign(c){state.campaign=c;renderContent();
+  // update camp tab highlight
+  document.querySelectorAll('.camp-tab').forEach(btn=>{
+    const isAll=c===ALL_CAMPS&&btn.textContent==='全部';
+    const match=btn.title===c||isAll;
+    btn.classList.toggle('active',match||(!btn.title&&c===ALL_CAMPS));
+  });
+  renderAll();
+}
 function setView(v){
   state.view=v;
   ['actions','channel','creative'].forEach(id=>document.getElementById('tab-'+id).classList.toggle('active',id===v));
@@ -452,11 +518,15 @@ function setView(v){
 
 function renderContent(){
   const g=state.game,gd=state.data[g]||{channel:[],creative:[]};
-  const chMed=computeMedians(gd.channel,g),crMed=computeMedians(gd.creative,g);
+  // Filter by campaign
+  const filterByCamp=rows=>state.campaign===ALL_CAMPS?rows:rows.filter(r=>r.campaign===state.campaign);
+  const chRows=filterByCamp(gd.channel);
+  const crRows=filterByCamp(gd.creative);
+  const chMed=computeMedians(chRows,g),crMed=computeMedians(crRows,g);
   const el=document.getElementById('main-content');
-  if(state.view==='actions') el.innerHTML=renderActions(gd,chMed,crMed,g);
-  else if(state.view==='channel') el.innerHTML=renderTable(gd.channel,chMed,'渠道',g);
-  else el.innerHTML=renderTable(gd.creative,crMed,'素材',g);
+  if(state.view==='actions') el.innerHTML=renderActions({channel:chRows,creative:crRows},chMed,crMed,g);
+  else if(state.view==='channel') el.innerHTML=renderTable(chRows,chMed,'渠道',g);
+  else el.innerHTML=renderTable(crRows,crMed,'素材',g);
 }
 
 const pct=v=>(v*100).toFixed(1)+'%';
@@ -671,16 +741,20 @@ function renderTable(rows,med,label,game){
 function copyActions(){
   const g=state.game,gd=state.data[g]||{channel:[],creative:[]};
   const thr=sigThr(g);
-  const chMed=computeMedians(gd.channel,g),crMed=computeMedians(gd.creative,g);
-  const chSig=gd.channel.filter(r=>r.users>=thr).map(r=>({...r,...tagRow(r,chMed)}));
-  const crSig=gd.creative.filter(r=>r.users>=thr).map(r=>({...r,...tagRow(r,crMed)}));
+  const filterByCamp=rows=>state.campaign===ALL_CAMPS?rows:rows.filter(r=>r.campaign===state.campaign);
+  const chRows=filterByCamp(gd.channel),crRows=filterByCamp(gd.creative);
+  const chMed=computeMedians(chRows,g),crMed=computeMedians(crRows,g);
+  const chSig=chRows.filter(r=>r.users>=thr).map(r=>({...r,...tagRow(r,chMed)}));
+  const crSig=crRows.filter(r=>r.users>=thr).map(r=>({...r,...tagRow(r,crMed)}));
   const week=document.getElementById('week-display').textContent;
-  let txt=`【${GAME_LABEL[g]}】週報篩除建議 ${week}\n\n`;
+  const campLabel=state.campaign===ALL_CAMPS?'全部Campaign':`Campaign: ${state.campaign}`;
+  let txt=`【${GAME_LABEL[g]}】週報篩除建議 ${week}\n${campLabel}\n\n`;
   const fmt=r=>{
     let s=`  · ${r.name}（${r.users}安裝，CPI $${r.cpi.toFixed(2)}，D1保留 ${(r.d1r*100).toFixed(1)}%，D3保留 ${(r.d3r*100).toFixed(1)}%`;
     if(r.hasRev)s+=`，D1 ARPU NT$${(r.d1arpu||0).toFixed(2)}，D3 ROAS ${((r.d3roas||0)*100).toFixed(1)}%`;
     const vi=visibleIssues(r.allIssues);
     if(vi.length)s+=`，${vi.join('、')}`;
+    if(r.campaign)s+=` [${r.campaign}]`;
     return s+`）`;
   };
   const cuts=[...chSig.filter(r=>r.verdict==='cut').map(r=>`[渠道] ${fmt(r)}`),
